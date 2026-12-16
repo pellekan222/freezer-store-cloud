@@ -15,6 +15,7 @@ from pydantic import BaseModel
 from storecloud.config import Settings
 from storecloud.db import Database, Freezer
 from storecloud.maintenance import Approver
+from storecloud.rollouts import RolloutEngine, RolloutError
 from storecloud.storeapi import Software, StoreApi, StoreApiError, http_client
 from storecloud.sync import sync_freezers
 
@@ -66,6 +67,25 @@ class DecisionOut(BaseModel):
     decided_at: datetime
 
 
+class RolloutFreezerOut(BaseModel):
+    freezer_id: str
+    state: str
+
+
+class RolloutOut(BaseModel):
+    id: int
+    version: str
+    state: str
+    created_at: datetime
+    finished_at: datetime | None
+    freezers: list[RolloutFreezerOut]
+
+
+class RolloutIn(BaseModel):
+    version: str
+    freezer_ids: list[str] | None = None
+
+
 def _utc(seconds: float) -> datetime:
     return datetime.fromtimestamp(seconds, UTC)
 
@@ -76,6 +96,7 @@ class Worker:
     def __init__(self, api: StoreApi, db: Database, clock: Callable[[], float], interval: float):
         self.api, self.db, self.clock, self.interval = api, db, clock, interval
         self.approver = Approver(api, db, clock)
+        self.rollouts = RolloutEngine(api, clock)
         self.store_name: str | None = None
         self.last_sync: float | None = None
         self.error: str | None = None
@@ -88,6 +109,7 @@ class Worker:
                 self.store_name = self.api.store().name
             sync_freezers(self.api, self.db)
             self.approver.run_once()
+            self.rollouts.advance()
             self.last_sync, self.error = self.clock(), None
         except Exception as error:  # noqa: BLE001 - the loop must survive any failed pass
             self.error = str(error)
@@ -184,6 +206,33 @@ def create_app(settings: Settings | None = None, store_api: StoreApi | None = No
             return api.software()
         except StoreApiError as error:
             raise HTTPException(502, str(error)) from error
+
+    def rollout_out(rollout) -> RolloutOut:
+        return RolloutOut(
+            id=rollout.id, version=rollout.version, state=rollout.state, created_at=_utc(rollout.created_at),
+            finished_at=_utc(rollout.finished_at) if rollout.finished_at is not None else None,
+            freezers=[RolloutFreezerOut(freezer_id=f.freezer_id, state=f.state) for f in rollout.freezers],
+        )
+
+    @app.post("/rollouts", status_code=201)
+    def create_rollout(body: RolloutIn) -> RolloutOut:
+        """Start a rollout. The background worker carries it out; this answers at once."""
+        try:
+            return rollout_out(worker.rollouts.create(body.version, body.freezer_ids))
+        except RolloutError as error:
+            raise HTTPException(error.status, error.message) from error
+
+    @app.get("/rollouts")
+    def list_rollouts() -> list[RolloutOut]:
+        """Every rollout, newest first."""
+        return [rollout_out(r) for r in worker.rollouts.list()]
+
+    @app.get("/rollouts/{rollout_id}")
+    def get_rollout(rollout_id: int) -> RolloutOut:
+        rollout = worker.rollouts.get(rollout_id)
+        if rollout is None:
+            raise HTTPException(404, "unknown rollout")
+        return rollout_out(rollout)
 
     @app.get("/maintenance-requests")
     def maintenance_requests(limit: int = Query(50, ge=1, le=500)) -> list[DecisionOut]:

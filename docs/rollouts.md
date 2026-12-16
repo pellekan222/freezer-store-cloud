@@ -83,7 +83,8 @@ These calls are added to the service's API ([`architecture.md`](architecture.md#
 ```
 
 Only `version` is required. Without `freezer_ids`, every freezer not on `version` is
-chosen, in the store's order. An explicit list is taken as given, in that order. The
+chosen, in the store's order. An explicit list is taken as given, in that order; an
+empty list (`[]`) is refused with `422` rather than starting a no-op rollout. The
 call answers at once with `201`; the background worker carries the rollout out.
 
 ```json
@@ -109,5 +110,5 @@ id, highest first (newest first).
 |---|---|
 | `404` | The version is not in `GET /software`, or `GET /rollouts/{id}` names an unknown rollout |
 | `409` | Another rollout is already `running` |
-| `422` | A `freezer_ids` entry is unknown, or the body is missing or malformed |
+| `422` | A `freezer_ids` list is empty or names an unknown freezer, or the body is missing or malformed |
 | `502` | The store API cannot be read while starting the rollout |

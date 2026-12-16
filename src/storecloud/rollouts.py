@@ -10,6 +10,8 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+import httpx
+
 from storecloud.storeapi import StoreApi, StoreApiError
 
 log = logging.getLogger(__name__)
@@ -81,7 +83,9 @@ class RolloutEngine:
             try:
                 installable = {s.version for s in self.api.software()}
                 states = self.api.freezers()
-            except StoreApiError as error:
+            except (StoreApiError, httpx.TransportError) as error:
+                # An error answer, or the store is unreachable at transport level: the
+                # documented 502 ("the store API cannot be read while starting the rollout").
                 raise RolloutError(502, str(error)) from error
             if version not in installable:
                 raise RolloutError(404, f"software {version} cannot be installed")
@@ -89,6 +93,10 @@ class RolloutEngine:
             if freezer_ids is None:
                 chosen = [f.id for f in states if f.software_version != version]
             else:
+                if not freezer_ids:
+                    # An empty list is refused rather than treated as a no-op rollout that
+                    # briefly blocks a real one with 409: ask for the default set instead.
+                    raise RolloutError(422, "freezer_ids must not be empty")
                 unknown = [fid for fid in freezer_ids if fid not in by_id]
                 if unknown:
                     raise RolloutError(422, f"unknown freezer(s): {', '.join(unknown)}")

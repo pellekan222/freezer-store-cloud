@@ -8,7 +8,13 @@ install of a different version already in progress) are driven through `StubStor
 """
 from datetime import UTC, datetime
 
-from storecloud.rollouts import RolloutEngine
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from storecloud.app import create_app
+from storecloud.config import Settings
+from storecloud.rollouts import RolloutEngine, RolloutError
 from storecloud.storeapi import FreezerState, Install, Software, StoreApiError
 
 DOWNLOAD = 12.0   # the fake store's default: seconds spent downloading
@@ -59,6 +65,41 @@ def test_refused_requests(worker, client):
     assert client.post("/rollouts", json={}).status_code == 422
     assert client.get("/rollouts/999").status_code == 404
     assert client.get("/rollouts").json() == []
+
+
+def test_an_empty_freezer_list_is_refused(worker, client):
+    # An explicit [] is not a no-op rollout; it is refused so it cannot briefly block a real one.
+    response = create(client, freezer_ids=[])
+    assert response.status_code == 422
+    assert client.get("/rollouts").json() == []
+
+
+def test_an_unreachable_store_when_starting_a_rollout_is_a_502():
+    class UnreachableStoreApi:
+        def software(self):
+            raise httpx.ConnectError("cannot connect")
+
+        def freezers(self):                     # pragma: no cover - software() fails first
+            return []
+
+    engine = RolloutEngine(UnreachableStoreApi(), clock=lambda: 0.0)
+    with pytest.raises(RolloutError) as raised:
+        engine.create(NEW)
+    assert raised.value.status == 502
+
+
+def test_an_unreachable_store_is_a_502_on_the_http_api():
+    class UnreachableStoreApi:
+        def software(self):
+            raise httpx.ConnectError("cannot connect")
+
+        def freezers(self):                     # pragma: no cover - software() fails first
+            return []
+
+    app = create_app(Settings(_env_file=None, database_url="sqlite://"),
+                     store_api=UnreachableStoreApi(), clock=lambda: 0.0, background=False)
+    with TestClient(app) as client:
+        assert client.post("/rollouts", json={"version": NEW}).status_code == 502
 
 
 def test_one_rollout_at_a_time(worker, client):

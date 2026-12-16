@@ -179,7 +179,7 @@ const rolloutState = {
 };
 
 const FREEZER_STATE = {
-  installed: "ok", failed: "hot", pending: "off", sent: "warn", downloading: "warn", installing: "warn",
+  installed: "ok", pending: "off", sent: "warn", downloading: "warn", installing: "warn",
 };
 
 const freezerTag = state => el("span", "tag " + (FREEZER_STATE[state] || "off"), state);

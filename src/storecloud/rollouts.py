@@ -134,21 +134,28 @@ class RolloutEngine:
         if freezer is None:
             return
         install = freezer.install
+        ours_in_flight = (install is not None and install.version == rollout.version
+                          and install.state in ("downloading", "installing"))
         if entry.state == PENDING:
             if freezer.software_version == rollout.version:
                 entry.state = INSTALLED
-            elif install is not None and install.version == rollout.version:
-                entry.state = SENT   # a matching install is already under way: follow it
+            elif ours_in_flight:
+                entry.state = SENT   # our install is already under way: follow it
             else:
                 self._send_install(rollout, entry)
             return
-        # Sent or later: follow the store's own install of this version.
-        if install is not None and install.version == rollout.version:
-            entry.state = _STORE_STATES.get(install.state, entry.state)
-        elif freezer.software_version == rollout.version:
+        # Sent or later: follow the store's install of our version, and recover to `pending`
+        # (so the next pass resends) when it fails or the store is busy with another version.
+        if freezer.software_version == rollout.version:
             entry.state = INSTALLED
-        elif install is None:
-            # Nothing reported and not on the version: the command did not take; send it again.
+        elif install is not None and install.version == rollout.version:
+            if install.state == "failed":
+                entry.state = PENDING   # the store gave up on our version: send it again
+            else:
+                entry.state = _STORE_STATES.get(install.state, entry.state)
+        elif install is None or install.state not in ("downloading", "installing"):
+            # Nothing is installing (none, another version that ended, or a failed one):
+            # go back to pending so the next pass sends ours.
             entry.state = PENDING
 
     def _send_install(self, rollout: Rollout, entry: RolloutFreezer) -> None:

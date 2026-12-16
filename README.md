@@ -1,8 +1,8 @@
 # Store cloud
 
 The cloud service of one store. It watches the store's ten freezers, keeps their
-temperature history, decides maintenance requests from service technicians and shows
-it all on a dashboard.
+temperature history, decides maintenance requests from service technicians, rolls
+software out to the freezers remotely and shows it all on a dashboard.
 
 The freezers are reached through the **store API** (`docs/store-api.md`). The service
 calls that API; nothing needs to reach the service from outside, so it runs on your
@@ -89,8 +89,8 @@ None of them needs Docker or a network.
 
 - `test_baseline.py` passes today and must keep passing.
 - `test_rollout.py` belongs to the feature in
-  `docs/features/remote-software-installation.md`. **It fails today: the feature is
-  not built yet.** The feature is done when it passes.
+  `docs/features/remote-software-installation.md`. It passes: the feature is built
+  ([`docs/rollouts.md`](docs/rollouts.md)).
 
 The fake store runs with short timings (an install takes about half a second), so a
 working rollout finishes in a few seconds. A test waiting on a rollout gives up as soon
@@ -104,4 +104,5 @@ make acceptance`.
 
 - `docs/store-api.md`: the store API (fixed).
 - `docs/architecture.md`: how the service is built, its HTTP API, design rules.
+- `docs/rollouts.md`: software rollouts: the operator flow, states and HTTP contract.
 - `docs/features/`: features asked for.

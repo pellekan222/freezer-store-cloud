@@ -2,7 +2,15 @@
 
 The fake store and a controlled clock: `advance()` moves time, `passes(n)` runs n worker
 passes, so an install takes exactly as long as the store says and no wall time is spent.
+
+The failure paths the fake store never produces (a store-reported `failed` install, an
+install of a different version already in progress) are driven through `StubStoreApi`.
 """
+from datetime import UTC, datetime
+
+from storecloud.rollouts import RolloutEngine
+from storecloud.storeapi import FreezerState, Install, Software, StoreApiError
+
 DOWNLOAD = 12.0   # the fake store's default: seconds spent downloading
 INSTALL = 8.0     # ... and installing
 NEW = "2.0.0"
@@ -102,3 +110,123 @@ def test_every_freezer_is_sent_an_install_and_ends_installed(worker, client, sto
     assert rollout["state"] == "completed"
     assert {f["state"] for f in rollout["freezers"]} == {"installed"}
     assert {f.software_version for f in store.freezer_states()} == {NEW}
+
+
+# -- recovery from a store install that is not progressing our version (R1) ------------
+#
+# The fake store always installs successfully, so these two failure paths are driven
+# through a stub store the test controls: a store-reported `failed` install for the
+# rollout version, and a different version already installing when the rollout starts.
+
+
+class StubStoreApi:
+    """The StoreApi surface the engine uses, with the freezers the test drives.
+
+    `install()` behaves like the store API (refuses while another install is in progress,
+    refuses a version already running, otherwise starts a `downloading` install). The test
+    then uses `report()` to set the store's latest install to any version and state (e.g.
+    `failed`, or an install of another version still `installing`) and `finish()` to let
+    the current install complete.
+    """
+
+    def __init__(self, clock, versions=(NEW,), current=None):
+        self.clock = clock
+        self._software = [Software(version=v, released="2026-01-01", notes="") for v in versions]
+        self._versions = dict(current or {"frys-01": "1.4.2"})
+        self._installs: dict[str, Install] = {}
+        self.install_calls: list[tuple[str, str]] = []
+        self._seq = 0
+
+    def software(self) -> list[Software]:
+        return list(self._software)
+
+    def freezers(self) -> list[FreezerState]:
+        return [FreezerState(
+            id=fid, name=fid, online=True, last_seen=datetime.fromtimestamp(self.clock(), UTC),
+            software_version=version, temperature_c=-18.0, setpoint_c=-18.0, door_open=False,
+            defrosting=False, install=self._installs.get(fid))
+            for fid, version in self._versions.items()]
+
+    def install(self, freezer_id: str, version: str) -> Install:
+        self.install_calls.append((freezer_id, version))
+        current = self._installs.get(freezer_id)
+        if current is not None and current.state in ("downloading", "installing"):
+            raise StoreApiError(409, "install_in_progress", f"{freezer_id} is already installing.")
+        if self._versions[freezer_id] == version:
+            raise StoreApiError(409, "already_installed", f"{freezer_id} already runs {version}.")
+        return self._store(freezer_id, version, "downloading")
+
+    def report(self, freezer_id: str, version: str, state: str) -> Install:
+        """The store's latest install for the freezer, in the given version and state."""
+        return self._store(freezer_id, version, state)
+
+    def finish(self, freezer_id: str) -> Install:
+        """The freezer's current install completes: it now runs that version."""
+        install = self._installs[freezer_id]
+        install.state, install.progress_pct = "installed", 100
+        install.finished_at = datetime.fromtimestamp(self.clock(), UTC)
+        self._versions[freezer_id] = install.version
+        return install
+
+    def _store(self, freezer_id: str, version: str, state: str) -> Install:
+        self._seq += 1
+        install = Install(id=f"inst-{self._seq:04d}", freezer_id=freezer_id, version=version, state=state,
+                          progress_pct=0, started_at=datetime.fromtimestamp(self.clock(), UTC))
+        self._installs[freezer_id] = install
+        return install
+
+
+def _freezer_state(engine, rollout_id=1, index=0):
+    return engine.get(rollout_id).freezers[index].state
+
+
+def test_a_store_reported_failed_install_is_resent_and_the_rollout_completes(clock):
+    api = StubStoreApi(clock)
+    engine = RolloutEngine(api, clock)
+    engine.create(NEW)
+    engine.advance()
+    assert _freezer_state(engine) == "sent"
+    assert api.install_calls == [("frys-01", NEW)]
+
+    api.report("frys-01", NEW, "failed")      # the store reports our install failed
+    engine.advance()
+    assert _freezer_state(engine) == "pending"
+
+    engine.advance()                          # a failed matching install is sent again
+    assert api.install_calls == [("frys-01", NEW), ("frys-01", NEW)]
+    assert _freezer_state(engine) == "sent"
+
+    api.finish("frys-01")                     # the store now completes the install
+    engine.advance()
+    rollout = engine.get(1)
+    assert rollout.state == "completed" and rollout.finished_at is not None
+    assert rollout.freezers[0].state == "installed"
+
+
+def test_a_different_version_install_in_progress_recovers_and_the_rollout_completes(clock):
+    api = StubStoreApi(clock)
+    api.report("frys-01", "1.5.0", "installing")   # another version is installing as we start
+    engine = RolloutEngine(api, clock)
+    engine.create(NEW)
+
+    engine.advance()                          # install_in_progress -> follow it, do not resend
+    assert _freezer_state(engine) == "sent"
+    assert api.install_calls == [("frys-01", NEW)]
+
+    engine.advance()                          # still installing: wait, do not wedge or resend
+    assert _freezer_state(engine) == "sent"
+    assert api.install_calls == [("frys-01", NEW)]
+
+    api.finish("frys-01")                     # the other install ends; the freezer runs 1.5.0
+    engine.advance()
+    assert _freezer_state(engine) == "pending"
+
+    engine.advance()                          # our version is sent again
+    assert api.install_calls == [("frys-01", NEW), ("frys-01", NEW)]
+    assert _freezer_state(engine) == "sent"
+
+    api.finish("frys-01")
+    engine.advance()
+    rollout = engine.get(1)
+    assert rollout.state == "completed"
+    assert rollout.freezers[0].state == "installed"
